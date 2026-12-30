@@ -17,8 +17,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Show project files
-        run: find . -maxdepth 8 -not -path '*/.git/*'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK 34 and accept licenses
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
       - name: Setup Gradle 8.2
         uses: gradle/actions/setup-gradle@v3
@@ -26,11 +31,7 @@ jobs:
           gradle-version: '8.2'
 
       - name: Build APK
-        run: |
-          export ANDROID_HOME=/usr/local/lib/android/sdk
-          export ANDROID_SDK_ROOT=$ANDROID_HOME
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
-          gradle assembleDebug --no-daemon --stacktrace
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
