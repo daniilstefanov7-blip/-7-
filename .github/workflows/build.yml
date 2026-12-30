@@ -130,6 +130,7 @@ jobs:
           import android.content.IntentFilter
           import android.graphics.Color
           import android.hardware.usb.UsbDevice
+          import android.hardware.usb.UsbDeviceConnection
           import android.hardware.usb.UsbManager
           import android.os.Build
           import android.os.Bundle
@@ -144,13 +145,18 @@ jobs:
           import java.io.ByteArrayOutputStream
           import java.util.concurrent.atomic.AtomicBoolean
 
-          class SerialWrap(private val port: UsbSerialPort) {
-              fun open(usb: UsbManager, baud: Int = 38400): Boolean = try {
-                  port.open(usb)
+          class SerialWrap(private val port: UsbSerialPort, private val conn: UsbDeviceConnection) {
+              fun open(baud: Int = 38400): Boolean = try {
+                  port.open(conn)
                   port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+                  try { port.setDTR(true) } catch (_: Exception) {}
+                  try { port.setRTS(true) } catch (_: Exception) {}
                   true
               } catch (e: Exception) { false }
-              fun close() { try { port.close() } catch (_: Exception) {} }
+              fun close() {
+                  try { port.close() } catch (_: Exception) {}
+                  try { conn.close() } catch (_: Exception) {}
+              }
               fun write(d: ByteArray) { try { port.write(d, 1000) } catch (_: Exception) {} }
               fun read(buf: ByteArray, t: Int): Int = try { port.read(buf, t) } catch (_: Exception) { -1 }
           }
@@ -601,9 +607,11 @@ jobs:
                   val drv = drivers.firstOrNull { it.device.deviceId == dev.deviceId } ?: run {
                       toast("Драйвер не найден"); return
                   }
+                  val connection = usb.openDevice(dev)
+                  if (connection == null) { toast("Не открыть USB-устройство"); return }
                   val port = drv.ports[0]
-                  val s = SerialWrap(port)
-                  if (!s.open(usb, 38400)) { toast("Не открыть порт"); return }
+                  val s = SerialWrap(port, connection)
+                  if (!s.open(38400)) { toast("Не открыть порт"); return }
                   serial = s
                   Thread {
                       val e = Elm(s)
