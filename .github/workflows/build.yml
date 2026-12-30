@@ -83,8 +83,8 @@ jobs:
                   applicationId = "com.volga.mikas"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "2.0 K-Line"
+                  versionCode = 5
+                  versionName = "2.1 K-Line W5"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -149,8 +149,6 @@ jobs:
               fun open(baud: Int = 10400): Boolean = try {
                   port.open(conn)
                   port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-                  try { port.setDTR(true) } catch (_: Exception) {}
-                  try { port.setRTS(true) } catch (_: Exception) {}
                   true
               } catch (e: Exception) { false }
 
@@ -158,10 +156,15 @@ jobs:
                   try { port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE) } catch (_: Exception) {}
               }
 
+              fun setLines(dtr: Boolean, rts: Boolean) {
+                  try { port.setDTR(dtr) } catch (_: Exception) {}
+                  try { port.setRTS(rts) } catch (_: Exception) {}
+              }
+
               fun flush() {
                   val tmp = ByteArray(256)
                   try {
-                      while (port.read(tmp, 30) > 0) { /* drain */ }
+                      while (port.read(tmp, 25) > 0) { /* drain */ }
                   } catch (_: Exception) {}
               }
 
@@ -214,80 +217,101 @@ jobs:
                   return null
               }
 
-              private fun readFrame(timeoutMs: Int = 500): ByteArray? {
+              private fun readFrame(timeoutMs: Int = 350): Pair<ByteArray?, ByteArray> {
                   val out = ByteArrayOutputStream()
                   val deadline = System.currentTimeMillis() + timeoutMs
                   while (System.currentTimeMillis() < deadline) {
-                      val n = port.read(rxBuf, 30)
+                      val n = port.read(rxBuf, 25)
                       if (n > 0) {
                           out.write(rxBuf, 0, n)
                           val resp = parseResponse(out.toByteArray())
-                          if (resp != null) return resp
+                          if (resp != null) return Pair(resp, out.toByteArray())
                       }
                   }
-                  return null
+                  return Pair(null, out.toByteArray())
               }
 
               @Synchronized
-              fun sendRaw(bytes: ByteArray, timeoutMs: Int = 500, log: ((String) -> Unit)? = null): ByteArray? {
+              fun sendRaw(bytes: ByteArray, timeoutMs: Int = 350): Pair<ByteArray?, ByteArray> {
+                  port.flush()
                   port.write(bytes)
-                  val out = ByteArrayOutputStream()
-                  val deadline = System.currentTimeMillis() + timeoutMs
-                  var resp: ByteArray? = null
-                  while (System.currentTimeMillis() < deadline) {
-                      val n = port.read(rxBuf, 30)
-                      if (n > 0) {
-                          out.write(rxBuf, 0, n)
-                          if (resp == null) {
-                              resp = parseResponse(out.toByteArray())
-                              if (resp != null) {
-                                  // give a tiny bit more to finish? already valid
-                                  break
-                              }
-                          }
-                      }
-                  }
-                  if (log != null) log("TX: ${hex(bytes)} | RX: ${hex(out.toByteArray())}")
-                  return resp
+                  return readFrame(timeoutMs)
               }
 
-              @Synchronized
-              fun request(payload: ByteArray, timeoutMs: Int = 500): ByteArray? {
-                  val frame = buildFrame(payload)
-                  return sendRaw(frame, timeoutMs)
+              /** Генерируем W5: ~25 мс низкий уровень + ~25 мс высокий */
+              private fun sendW5() {
+                  try {
+                      port.setBaud(400)
+                      port.write(byteArrayOf(0))
+                      Thread.sleep(24)
+                      port.setBaud(10400)
+                      Thread.sleep(5)
+                  } catch (_: Exception) {}
               }
 
               fun init(log: (String) -> Unit): Boolean {
                   port.setBaud(10400)
                   port.flush()
-                  log("K-Line 10400 8N1. Fast Init...")
+                  log("K-Line 10400 8N1. Перебор DTR/RTS и W5...")
 
-                  // 1. ISO 14230-2 Fast Init + StartCommunication (C1 33 F1 81 9A)
-                  val fastInit = byteArrayOf(0xC1.toByte(), 0x33, 0xF1.toByte(), 0x81.toByte(), 0x9A.toByte())
-                  val r1 = sendRaw(fastInit, 600) { msg -> log("FastInit: $msg") }
-                  if (r1 != null) {
-                      log("FastInit OK! Ответ ЭБУ: ${hex(r1)}")
-                      return true
+                  val states = listOf(
+                      Pair(false, false),
+                      Pair(true, false),
+                      Pair(false, true),
+                      Pair(true, true)
+                  )
+                  val frames = listOf(
+                      "C1_33" to byteArrayOf(0xC1.toByte(), 0x33, 0xF1.toByte(), 0x81.toByte(), 0x9A.toByte()),
+                      "81_10" to byteArrayOf(0x81.toByte(), 0x10, 0xF1.toByte(), 0x81.toByte(), 0xFD.toByte())
+                  )
+
+                  for ((dtr, rts) in states) {
+                      port.setLines(dtr, rts)
+                      Thread.sleep(60)
+                      port.flush()
+                      val prefix = "DTR=$dtr RTS=$rts"
+                      log("--- $prefix ---")
+
+                      for ((name, frame) in frames) {
+                          // 1. W5 + frame
+                          sendW5()
+                          val (r1, raw1) = sendRaw(frame, 350)
+                          log("$name+W5 RX: ${hex(raw1)}")
+                          if (r1 != null) {
+                              log("ЭБУ ОТВЕТИЛ! $name+W5: ${hex(r1)}")
+                              return true
+                          }
+
+                          // 2. frame без W5
+                          port.flush()
+                          Thread.sleep(40)
+                          val (r2, raw2) = sendRaw(frame, 350)
+                          log("$name RX: ${hex(raw2)}")
+                          if (r2 != null) {
+                              log("ЭБУ ОТВЕТИЛ! $name: ${hex(r2)}")
+                              return true
+                          }
+                      }
+
+                      // 3. Проверка TesterPresent 3E
+                      val tp = byteArrayOf(0x81.toByte(), 0x10, 0xF1.toByte(), 0x3E, 0x40)
+                      val (r3, raw3) = sendRaw(tp, 300)
+                      log("3E RX: ${hex(raw3)}")
+                      if (r3 != null && r3.isNotEmpty() && (r3[0].toInt() and 0xFF) == 0x7E) {
+                          log("TesterPresent OK!")
+                          return true
+                      }
                   }
 
-                  // 2. Попытка StartCommunication напрямую (81 10 F1 81 FD)
-                  val startComm = byteArrayOf(0x81.toByte(), 0x10, 0xF1.toByte(), 0x81.toByte(), 0xFD.toByte())
-                  val r2 = sendRaw(startComm, 500) { msg -> log("StartComm: $msg") }
-                  if (r2 != null) {
-                      log("StartComm OK! Ответ ЭБУ: ${hex(r2)}")
-                      return true
-                  }
-
-                  // 3. TesterPresent 3E (81 10 F1 3E 40)
-                  val tp = buildFrame(byteArrayOf(0x3E))
-                  val r3 = sendRaw(tp, 400) { msg -> log("TesterPresent: $msg") }
-                  if (r3 != null && r3.isNotEmpty() && (r3[0].toInt() and 0xFF) == 0x7E) {
-                      log("TesterPresent OK!")
-                      return true
-                  }
-
-                  log("ЭБУ не ответил на Fast Init. Проверьте зажигание (ON) и что адаптер KKL VAG-COM вставлен в OBD2.")
+                  log("ЭБУ не ответил. Включено ли зажигание (ключ ON, горит Check Engine)?")
                   return false
+              }
+
+              @Synchronized
+              fun request(payload: ByteArray, timeoutMs: Int = 450): ByteArray? {
+                  val frame = buildFrame(payload)
+                  val (resp, _) = sendRaw(frame, timeoutMs)
+                  return resp
               }
           }
 
@@ -382,8 +406,9 @@ jobs:
               }
 
               private fun appendLog(s: String) {
-                  connLog.append(s).append("\n")
-                  runOnUiThread { if (::scanOutput.isInitialized) scanOutput.text = connLog.toString() }
+                  synchronized(connLog) { connLog.append(s).append("\n") }
+                  val txt = synchronized(connLog) { connLog.toString() }
+                  runOnUiThread { if (::scanOutput.isInitialized) scanOutput.text = txt }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -402,7 +427,7 @@ jobs:
               private fun buildUI() {
                   val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                   statusBar = TextView(this).apply {
-                      text = "Вставьте KKL VAG-COM адаптер"
+                      text = "Включите зажигание и вставьте KKL VAG-COM"
                       setPadding(24, 24, 24, 24)
                       setBackgroundColor(Color.parseColor("#EEEEEE"))
                       textSize = 14f
@@ -555,7 +580,7 @@ jobs:
                   val sv = ScrollView(this).apply { addView(scanOutput) }
                   ll.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
                   btnReconnect.setOnClickListener {
-                      connLog.clear()
+                      synchronized(connLog) { connLog.clear() }
                       scanOutput.text = ""
                       tryAutoConnect()
                   }
@@ -612,7 +637,7 @@ jobs:
               private fun readLocal(lid: Int): ByteArray? {
                   if (!connected) return null
                   val k = kline ?: return null
-                  val p = k.request(Mikas.readLocal(lid), 400) ?: return null
+                  val p = k.request(Mikas.readLocal(lid), 450) ?: return null
                   if (p.size < 3) return null
                   if ((p[0].toInt() and 0xFF) != 0x61) return null
                   if ((p[1].toInt() and 0xFF) != (lid and 0xFF)) return null
@@ -704,7 +729,10 @@ jobs:
                   val s = SerialWrap(port, connection)
                   if (!s.open(10400)) { appendLog("Не открыть COM-порт"); return }
                   serial = s
-                  runOnUiThread { statusBar.text = "Инициализация K-Line..."; statusBar.setBackgroundColor(Color.parseColor("#FFF9C4")) }
+                  runOnUiThread {
+                      statusBar.text = "Поиск ЭБУ (перебор DTR/RTS + W5)..."
+                      statusBar.setBackgroundColor(Color.parseColor("#FFF9C4"))
+                  }
                   Thread {
                       appendLog("=== Подключение K-Line ===")
                       val k = Kline(s)
@@ -712,7 +740,7 @@ jobs:
                       kline = k
                       connected = ok
                       runOnUiThread {
-                          statusBar.text = if (ok) "Подключено (K-Line 10.4k)" else "Ошибка K-Line init! Смотри лог во вкладке «Сканер»"
+                          statusBar.text = if (ok) "Подключено к ЭБУ!" else "ЭБУ не ответил. Смотри лог в «Сканер»"
                           statusBar.setBackgroundColor(if (ok) Color.parseColor("#C8E6C9") else Color.parseColor("#FFCDD2"))
                       }
                   }.start()
