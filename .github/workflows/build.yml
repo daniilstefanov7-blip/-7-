@@ -151,7 +151,7 @@ jobs:
                   true
               } catch (e: Exception) { false }
               fun close() { try { port.close() } catch (_: Exception) {} }
-              fun write(d: ByteArray) { port.write(d, 1000) }
+              fun write(d: ByteArray) { try { port.write(d, 1000) } catch (_: Exception) {} }
               fun read(buf: ByteArray, t: Int): Int = try { port.read(buf, t) } catch (_: Exception) { -1 }
           }
 
@@ -206,8 +206,10 @@ jobs:
 
           object Mikas {
               fun readLocal(lid: Int) = "21%02X".format(lid)
-              fun writeLocal(lid: Int, data: ByteArray) = "3D%02X".format(lid) + data.joinToString("") { "%02X".format(it) }
-              fun startRoutine(lid: Int, data: ByteArray = byteArrayOf()) = "31%02X".format(lid) + data.joinToString("") { "%02X".format(it) }
+              fun writeLocal(lid: Int, data: ByteArray) =
+                  "3D%02X".format(lid) + data.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+              fun startRoutine(lid: Int, data: ByteArray = byteArrayOf()) =
+                  "31%02X".format(lid) + data.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
               fun readDtcByStatus() = "18FF"
               fun readDtcLegacy() = "13"
               fun clearDtc() = "14FFFFFF"
@@ -438,7 +440,7 @@ jobs:
                           var how = ""
                           val e = elm
                           if (connected && e != null) {
-                              val r = e.cmd(Mikas.writeLocal(lid, byteArrayOf(0)), 1500)
+                              val r = e.cmd(Mikas.writeLocal(lid, byteArrayOf(0.toByte())), 1500)
                               if (r?.startsWith("7D") == true) { ok = true; how = "запись 0 в LID 0x%02X".format(lid) }
                               if (!ok) for (rt in listOf(0x01, 0x02, 0xFE, 0xFF)) {
                                   val rr = e.cmd(Mikas.startRoutine(rt, byteArrayOf(0xFF.toByte())), 1500)
