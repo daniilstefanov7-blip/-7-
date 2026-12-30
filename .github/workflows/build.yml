@@ -83,8 +83,8 @@ jobs:
                   applicationId = "com.volga.mikas"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -153,6 +153,9 @@ jobs:
                   try { port.setRTS(true) } catch (_: Exception) {}
                   true
               } catch (e: Exception) { false }
+              fun setBaud(baud: Int) {
+                  try { port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE) } catch (_: Exception) {}
+              }
               fun close() {
                   try { port.close() } catch (_: Exception) {}
                   try { conn.close() } catch (_: Exception) {}
@@ -165,28 +168,66 @@ jobs:
               private val rxBuf = ByteArray(512)
 
               fun init(): Boolean {
-                  if (!at("ATZ", 1500)) return false
-                  at("ATE0"); at("ATL0"); at("ATS0"); at("ATH0"); at("ATAT1"); at("ATST FF")
-                  if (!at("ATSP 5", 2000)) return false
-                  at("ATSH 81 10 F1")
-                  repeat(3) {
-                      val r = cmd("3E", 800)
-                      if (r != null && r.contains("7E")) return true
-                      Thread.sleep(150)
+                  for (baud in listOf(38400, 115200, 9600, 57600)) {
+                      port.setBaud(baud)
+                      if (probe()) return true
                   }
                   return false
               }
 
-              @Synchronized
-              fun cmd(hex: String, timeoutMs: Int = 800): String? {
-                  port.write("$hex\r".toByteArray())
-                  val raw = readUntilPrompt(timeoutMs) ?: return null
-                  return clean(raw)
+              private fun probe(): Boolean {
+                  if (!at("ATZ", 1500)) return false
+                  at("ATE0", 500)
+                  at("ATL0", 500)
+                  at("ATS0", 500)
+                  at("ATH0", 500)
+                  at("ATAT1", 500)
+                  at("ATST 32", 500)
+
+                  var ok = false
+                  if (at("ATSP 5", 1500)) {
+                      at("ATSH 80 10 F1", 500)
+                      ok = testerPresent()
+                  }
+                  if (!ok && at("ATSP 4", 1500)) {
+                      at("ATSH 80 10 F1", 500)
+                      ok = testerPresent()
+                  }
+                  if (!ok) {
+                      at("ATSP 0", 1000)
+                      at("ATSH 80 10 F1", 500)
+                      ok = testerPresent()
+                  }
+                  return ok
+              }
+
+              private fun testerPresent(): Boolean {
+                  repeat(3) {
+                      val r = cmd("3E", 800)
+                      if (r != null && r.contains("7E")) return true
+                      Thread.sleep(120)
+                  }
+                  return false
               }
 
               private fun at(cmd: String, t: Int = 500): Boolean {
-                  val r = cmd(cmd, t) ?: return false
-                  return r.contains("OK") || r.contains("ELM")
+                  val raw = rawCmd(cmd, t) ?: return false
+                  val u = raw.uppercase()
+                  return u.contains("OK") || u.contains("ELM")
+              }
+
+              @Synchronized
+              fun cmd(hex: String, timeoutMs: Int = 800): String? {
+                  val raw = rawCmd(hex, timeoutMs) ?: return null
+                  val lines = raw.split("\r", "\n")
+                      .map { it.replace(" ", "").trim() }
+                      .filter { it.isNotEmpty() && !it.startsWith("SEARCHING") && !it.startsWith("BUSINIT") && !it.contains(">") }
+                  return lines.firstOrNull { it.length >= 2 && it.all { ch -> ch in '0'..'9' || ch in 'A'..'F' || ch in 'a'..'f' } }
+              }
+
+              private fun rawCmd(cmd: String, timeoutMs: Int = 800): String? {
+                  port.write("$cmd\r".toByteArray())
+                  return readUntilPrompt(timeoutMs)
               }
 
               private fun readUntilPrompt(t: Int): String? {
@@ -200,13 +241,6 @@ jobs:
                       }
                   }
                   return if (buf.size() == 0) null else buf.toString()
-              }
-
-              private fun clean(raw: String): String? {
-                  val lines = raw.split("\r", "\n")
-                      .map { it.replace(" ", "").trim() }
-                      .filter { it.isNotEmpty() && !it.startsWith("SEARCHING") && !it.startsWith("BUSINIT") && !it.contains(">") }
-                  return lines.firstOrNull { it.length >= 2 && it.all { ch -> ch in '0'..'9' || ch in 'A'..'F' || ch in 'a'..'f' } }
               }
           }
 
@@ -527,10 +561,13 @@ jobs:
                   val e = elm ?: return null
                   val r = e.cmd(Mikas.readLocal(lid), 1000) ?: return null
                   val b = r.hexToBytes() ?: return null
-                  if (b.size < 3) return null
-                  if ((b[0].toInt() and 0xFF) != 0x61) return null
-                  if ((b[1].toInt() and 0xFF) != (lid and 0xFF)) return null
-                  return b.copyOfRange(2, b.size)
+                  val idx = when {
+                      b.size >= 3 && (b[0].toInt() and 0xFF) == 0x61 -> 0
+                      b.size >= 6 && (b[3].toInt() and 0xFF) == 0x61 -> 3
+                      else -> return null
+                  }
+                  if ((b[idx + 1].toInt() and 0xFF) != (lid and 0xFF)) return null
+                  return b.copyOfRange(idx + 2, b.size)
               }
 
               private fun readDtc() {
@@ -594,9 +631,9 @@ jobs:
 
               private fun requestPerm(dev: UsbDevice) {
                   val usb = getSystemService(UsbManager::class.java)
+                  val flags = PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   val pi = PendingIntent.getBroadcast(
-                      this, 0, Intent(ACTION_USB).setPackage(packageName),
-                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      this, 0, Intent(ACTION_USB).setPackage(packageName), flags
                   )
                   usb.requestPermission(dev, pi)
               }
@@ -613,13 +650,14 @@ jobs:
                   val s = SerialWrap(port, connection)
                   if (!s.open(38400)) { toast("Не открыть порт"); return }
                   serial = s
+                  runOnUiThread { statusBar.text = "Подключение к ЭБУ..." }
                   Thread {
                       val e = Elm(s)
                       val ok = e.init()
                       elm = e
                       connected = ok
                       runOnUiThread {
-                          statusBar.text = if (ok) "Подключено" else "Ошибка инициализации"
+                          statusBar.text = if (ok) "Подключено" else "Ошибка инициализации (проверьте зажигание и адаптер)"
                           statusBar.setBackgroundColor(if (ok) Color.parseColor("#C8E6C9") else Color.parseColor("#FFCDD2"))
                       }
                   }.start()
