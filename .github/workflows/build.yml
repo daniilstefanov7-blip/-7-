@@ -83,8 +83,8 @@ jobs:
                   applicationId = "com.volga.mikas"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 3
+                  versionName = "1.2"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -156,6 +156,12 @@ jobs:
               fun setBaud(baud: Int) {
                   try { port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE) } catch (_: Exception) {}
               }
+              fun flush() {
+                  val tmp = ByteArray(256)
+                  try {
+                      while (port.read(tmp, 50) > 0) { /* drain */ }
+                  } catch (_: Exception) {}
+              }
               fun close() {
                   try { port.close() } catch (_: Exception) {}
                   try { conn.close() } catch (_: Exception) {}
@@ -167,47 +173,74 @@ jobs:
           class Elm(private val port: SerialWrap) {
               private val rxBuf = ByteArray(512)
 
-              fun init(): Boolean {
+              fun init(log: (String) -> Unit): Boolean {
+                  var foundBaud = -1
                   for (baud in listOf(38400, 115200, 9600, 57600)) {
                       port.setBaud(baud)
-                      if (probe()) return true
+                      port.flush()
+                      log("Пробуем скорость $baud...")
+                      val r = rawCmd("ATZ", 2000)
+                      val clean = cleanOneLine(r)
+                      log("ATZ -> ${clean ?: "нет ответа"}")
+                      if (clean != null && (clean.contains("ELM", true) || clean.contains("OK", true))) {
+                          foundBaud = baud
+                          break
+                      }
                   }
-                  return false
-              }
+                  if (foundBaud == -1) {
+                      for (baud in listOf(38400, 115200, 9600, 57600)) {
+                          port.setBaud(baud)
+                          port.flush()
+                          val r = rawCmd("ATI", 1000)
+                          val clean = cleanOneLine(r)
+                          log("ATI @$baud -> ${clean ?: "нет ответа"}")
+                          if (clean != null && (clean.contains("ELM", true) || clean.contains("OK", true))) {
+                              foundBaud = baud
+                              break
+                          }
+                      }
+                  }
+                  if (foundBaud == -1) {
+                      log("Адаптер не ответил на AT-команды. Либо это не ELM327 (а простой K-Line), либо проблема с портом.")
+                      return false
+                  }
+                  log("Адаптер ответил на скорости $foundBaud")
 
-              private fun probe(): Boolean {
-                  if (!at("ATZ", 1500)) return false
                   at("ATE0", 500)
                   at("ATL0", 500)
                   at("ATS0", 500)
                   at("ATH0", 500)
                   at("ATAT1", 500)
-                  at("ATST 32", 500)
+                  at("ATST 64", 500)
 
-                  var ok = false
-                  if (at("ATSP 5", 1500)) {
-                      at("ATSH 80 10 F1", 500)
-                      ok = testerPresent()
-                  }
-                  if (!ok && at("ATSP 4", 1500)) {
-                      at("ATSH 80 10 F1", 500)
-                      ok = testerPresent()
-                  }
-                  if (!ok) {
-                      at("ATSP 0", 1000)
-                      at("ATSH 80 10 F1", 500)
-                      ok = testerPresent()
-                  }
-                  return ok
-              }
+                  // 1. Fast init ISO 14230-4, физический адрес 10 F1 (2 байта! ELM сам добавит длину и чексумму)
+                  for (proto in listOf("ATSP 4", "ATSP 5", "ATSP 0")) {
+                      val pr = rawCmd(proto, 2000)
+                      log("$proto -> ${cleanOneLine(pr) ?: "нет ответа"}")
+                      if (cleanOneLine(pr)?.contains("OK", true) != true) continue
 
-              private fun testerPresent(): Boolean {
-                  repeat(3) {
-                      val r = cmd("3E", 800)
-                      if (r != null && r.contains("7E")) return true
-                      Thread.sleep(120)
+                      for (hdr in listOf("10 F1", "10 F0", "33 F1")) {
+                          val hr = rawCmd("ATSH $hdr", 500)
+                          log("ATSH $hdr -> ${cleanOneLine(hr) ?: "нет ответа"}")
+                          val tp = rawCmd("3E", 2500)
+                          val tpClean = cleanOneLine(tp)
+                          log("3E (hdr $hdr) -> ${tpClean ?: "нет ответа"}")
+                          if (tpClean != null && tpClean.contains("7E", true)) {
+                              log("СВЯЗЬ С ЭБУ ЕСТЬ!")
+                              return true
+                          }
+                      }
                   }
                   return false
+              }
+
+              private fun cleanOneLine(raw: String?): String? {
+                  if (raw == null) return null
+                  return raw.replace("\r", " ").replace("\n", " ")
+                      .replace(">", "")
+                      .replace(Regex("\\s+"), " ")
+                      .trim()
+                      .ifEmpty { null }
               }
 
               private fun at(cmd: String, t: Int = 500): Boolean {
@@ -217,7 +250,7 @@ jobs:
               }
 
               @Synchronized
-              fun cmd(hex: String, timeoutMs: Int = 800): String? {
+              fun cmd(hex: String, timeoutMs: Int = 1200): String? {
                   val raw = rawCmd(hex, timeoutMs) ?: return null
                   val lines = raw.split("\r", "\n")
                       .map { it.replace(" ", "").trim() }
@@ -225,6 +258,7 @@ jobs:
                   return lines.firstOrNull { it.length >= 2 && it.all { ch -> ch in '0'..'9' || ch in 'A'..'F' || ch in 'a'..'f' } }
               }
 
+              @Synchronized
               private fun rawCmd(cmd: String, timeoutMs: Int = 800): String? {
                   port.write("$cmd\r".toByteArray())
                   return readUntilPrompt(timeoutMs)
@@ -322,6 +356,7 @@ jobs:
               private lateinit var knockLidInput: EditText
               private lateinit var knockStatus: TextView
               private lateinit var scanOutput: TextView
+              private val connLog = StringBuilder()
               private val ACTION_USB = "com.volga.mikas.USB_PERM"
               private val running = AtomicBoolean(true)
 
@@ -332,7 +367,7 @@ jobs:
                               val dev: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                               if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                                   dev?.let { openDevice(it) }
-                              } else toast("Нет разрешения USB")
+                              } else appendLog("Нет разрешения USB")
                           }
                           UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                               val dev: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
@@ -340,6 +375,11 @@ jobs:
                           }
                       }
                   }
+              }
+
+              private fun appendLog(s: String) {
+                  connLog.append(s).append("\n")
+                  runOnUiThread { if (::scanOutput.isInitialized) scanOutput.text = connLog.toString() }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -504,20 +544,17 @@ jobs:
                   val sv = ScrollView(this).apply { addView(scanOutput) }
                   ll.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
                   btn.setOnClickListener {
-                      scanOutput.text = "Сканирование..."
+                      appendLog("=== Сканирование LID ===")
                       Thread {
-                          val sb = StringBuilder()
                           for (lid in 0x00..0xFF) {
                               if (!connected || !running.get()) break
                               val d = readLocal(lid)
                               if (d != null && d.isNotEmpty()) {
-                                  sb.append("0x%02X: %s\n".format(lid, d.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }))
-                                  val txt = sb.toString()
-                                  runOnUiThread { scanOutput.text = txt }
+                                  appendLog("0x%02X: %s".format(lid, d.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }))
                               }
                               Thread.sleep(30)
                           }
-                          runOnUiThread { scanOutput.text = "Готово.\n\n" + scanOutput.text }
+                          appendLog("=== Готово ===")
                       }.start()
                   }
                   return ll
@@ -559,7 +596,7 @@ jobs:
               private fun readLocal(lid: Int): ByteArray? {
                   if (!connected) return null
                   val e = elm ?: return null
-                  val r = e.cmd(Mikas.readLocal(lid), 1000) ?: return null
+                  val r = e.cmd(Mikas.readLocal(lid), 1200) ?: return null
                   val b = r.hexToBytes() ?: return null
                   val idx = when {
                       b.size >= 3 && (b[0].toInt() and 0xFF) == 0x61 -> 0
@@ -624,8 +661,13 @@ jobs:
               private fun tryAutoConnect() {
                   val usb = getSystemService(UsbManager::class.java)
                   val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usb)
-                  if (drivers.isEmpty()) { toast("Адаптер не найден"); return }
-                  val dev = drivers[0].device
+                  if (drivers.isEmpty()) {
+                      appendLog("USB драйвер не найден (адаптер не подключён?)")
+                      return
+                  }
+                  val drv = drivers[0]
+                  val dev = drv.device
+                  appendLog("Найден USB: VID=${Integer.toHexString(dev.vendorId)} PID=${Integer.toHexString(dev.productId)}, драйвер=${drv.javaClass.simpleName}")
                   if (usb.hasPermission(dev)) openDevice(dev) else requestPerm(dev)
               }
 
@@ -642,28 +684,26 @@ jobs:
                   val usb = getSystemService(UsbManager::class.java)
                   val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usb)
                   val drv = drivers.firstOrNull { it.device.deviceId == dev.deviceId } ?: run {
-                      toast("Драйвер не найден"); return
+                      appendLog("Драйвер не найден для устройства"); return
                   }
                   val connection = usb.openDevice(dev)
-                  if (connection == null) { toast("Не открыть USB-устройство"); return }
+                  if (connection == null) { appendLog("Не открыть USB-устройство"); return }
                   val port = drv.ports[0]
                   val s = SerialWrap(port, connection)
-                  if (!s.open(38400)) { toast("Не открыть порт"); return }
+                  if (!s.open(38400)) { appendLog("Не открыть COM-порт"); return }
                   serial = s
-                  runOnUiThread { statusBar.text = "Подключение к ЭБУ..." }
+                  runOnUiThread { statusBar.text = "Подключение к ЭБУ..."; statusBar.setBackgroundColor(Color.parseColor("#FFF9C4")) }
                   Thread {
                       val e = Elm(s)
-                      val ok = e.init()
+                      val ok = e.init { msg -> appendLog(msg) }
                       elm = e
                       connected = ok
                       runOnUiThread {
-                          statusBar.text = if (ok) "Подключено" else "Ошибка инициализации (проверьте зажигание и адаптер)"
+                          statusBar.text = if (ok) "Подключено" else "Ошибка init! Смотри лог во вкладке «Сканер»"
                           statusBar.setBackgroundColor(if (ok) Color.parseColor("#C8E6C9") else Color.parseColor("#FFCDD2"))
                       }
                   }.start()
               }
-
-              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
               override fun onDestroy() {
                   running.set(false)
