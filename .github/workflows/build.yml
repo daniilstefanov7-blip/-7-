@@ -31,6 +31,12 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
+      - name: Download Gradle 8.2
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-8.2-bin.zip
+          unzip -q gradle-8.2-bin.zip -d /tmp
+          /tmp/gradle-8.2/bin/gradle --version
+
       - name: Repair and write all project files
         run: |
           rm -rf .github/workflows/app .github/workflows/src app/app
@@ -142,8 +148,6 @@ jobs:
               fun open(usb: UsbManager, baud: Int = 38400): Boolean = try {
                   port.open(usb)
                   port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-                  port.setDTR(true)
-                  port.setRTS(true)
                   true
               } catch (e: Exception) { false }
               fun close() { try { port.close() } catch (_: Exception) {} }
@@ -621,19 +625,19 @@ jobs:
           }
           EOF
 
-      - name: Setup Gradle 8.2
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.2'
+      - name: Show files
+        run: |
+          find app -maxdepth 8 -type f
+          head -n 5 app/src/main/java/com/volga/mikas/MainActivity.kt
 
       - name: Build APK
         run: |
           set +e
-          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+          /tmp/gradle-8.2/bin/gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
           RC=${PIPESTATUS[0]}
           if [ $RC -ne 0 ]; then
             echo "=== ОШИБКА СБОРКИ ==="
-            grep -i -E -C 2 "e: |error:|FAILURE|What went wrong|Could not" build.log | tail -n 80
+            grep -i -E -C 3 "e: |error:|FAILURE|What went wrong|Could not|Unresolved|Type mismatch" build.log | tail -n 100
             exit $RC
           fi
 
