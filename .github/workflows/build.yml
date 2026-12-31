@@ -83,8 +83,8 @@ jobs:
                   applicationId = "com.volga.mikas"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "2.1 K-Line W5"
+                  versionCode = 6
+                  versionName = "2.2 K-Line W5+Slow"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -168,6 +168,21 @@ jobs:
                   } catch (_: Exception) {}
               }
 
+              fun flushFast() {
+                  val tmp = ByteArray(256)
+                  try {
+                      while (port.read(tmp, 5) > 0) { /* drain */ }
+                  } catch (_: Exception) {}
+              }
+
+              fun setBreak(on: Boolean): Boolean {
+                  return try {
+                      val v = if (on) 0x43 else 0x03
+                      val r = conn.controlTransfer(0x40, 0xA1, v, 0x0C, null, 0, 100)
+                      r >= 0
+                  } catch (_: Exception) { false }
+              }
+
               fun close() {
                   try { port.close() } catch (_: Exception) {}
                   try { conn.close() } catch (_: Exception) {}
@@ -201,8 +216,8 @@ jobs:
                   for (start in 0..buf.size - 5) {
                       val fmt = buf[start].toInt() and 0xFF
                       if ((fmt and 0x80) == 0) continue
-                      if ((fmt and 0x40) != 0) continue
                       val dataLen = fmt and 0x3F
+                      if (dataLen == 0 || dataLen > 63) continue
                       val total = 4 + dataLen
                       if (start + total > buf.size) continue
                       val target = buf[start + 1].toInt() and 0xFF
@@ -238,21 +253,49 @@ jobs:
                   return readFrame(timeoutMs)
               }
 
-              /** Генерируем W5: ~25 мс низкий уровень + ~25 мс высокий */
+              @Synchronized
+              fun sendRawNoFlush(bytes: ByteArray, timeoutMs: Int = 350): Pair<ByteArray?, ByteArray> {
+                  port.write(bytes)
+                  return readFrame(timeoutMs)
+              }
+
               private fun sendW5() {
                   try {
-                      port.setBaud(400)
-                      port.write(byteArrayOf(0))
-                      Thread.sleep(24)
+                      port.setBaud(360)
+                      port.flushFast()
+                      port.write(byteArrayOf(0x00.toByte()))
+                      Thread.sleep(27)
                       port.setBaud(10400)
-                      Thread.sleep(5)
+                      Thread.sleep(22)
                   } catch (_: Exception) {}
+              }
+
+              private fun sendSlowInit(log: (String) -> Unit) {
+                  val ok = port.setBreak(true)
+                  log("CH340 BREAK: $ok")
+                  if (!ok) return
+                  try {
+                      // 0x33 LSB first: start(0), 1,1,0,0,1,1,0,0, stop(1) по 200 мс = 5 bps
+                      Thread.sleep(200)
+                      port.setBreak(false); Thread.sleep(200)
+                      port.setBreak(false); Thread.sleep(200)
+                      port.setBreak(true);  Thread.sleep(200)
+                      port.setBreak(true);  Thread.sleep(200)
+                      port.setBreak(false); Thread.sleep(200)
+                      port.setBreak(false); Thread.sleep(200)
+                      port.setBreak(true);  Thread.sleep(200)
+                      port.setBreak(true);  Thread.sleep(200)
+                      port.setBreak(false); Thread.sleep(200)
+                      port.setBaud(10400)
+                  } catch (_: Exception) {
+                      port.setBreak(false)
+                  }
               }
 
               fun init(log: (String) -> Unit): Boolean {
                   port.setBaud(10400)
                   port.flush()
-                  log("K-Line 10400 8N1. Перебор DTR/RTS и W5...")
+                  log("K-Line 10400 8N1. Поиск ЭБУ (W5 Fast Init)...")
 
                   val states = listOf(
                       Pair(false, false),
@@ -260,526 +303,39 @@ jobs:
                       Pair(false, true),
                       Pair(true, true)
                   )
-                  val frames = listOf(
-                      "C1_33" to byteArrayOf(0xC1.toByte(), 0x33, 0xF1.toByte(), 0x81.toByte(), 0x9A.toByte()),
-                      "81_10" to byteArrayOf(0x81.toByte(), 0x10, 0xF1.toByte(), 0x81.toByte(), 0xFD.toByte())
+                  val variants = listOf(
+                      "81_10" to byteArrayOf(0x81.toByte(), 0x10.toByte(), 0xF1.toByte(), 0x81.toByte(), 0xFD.toByte()),
+                      "C1_10" to byteArrayOf(0xC1.toByte(), 0x10.toByte(), 0xF1.toByte(), 0x81.toByte(), 0xBD.toByte()),
+                      "C1_33" to byteArrayOf(0xC1.toByte(), 0x33.toByte(), 0xF1.toByte(), 0x81.toByte(), 0x9A.toByte())
                   )
 
                   for ((dtr, rts) in states) {
                       port.setLines(dtr, rts)
-                      Thread.sleep(60)
+                      port.setBaud(10400)
                       port.flush()
-                      val prefix = "DTR=$dtr RTS=$rts"
-                      log("--- $prefix ---")
-
-                      for ((name, frame) in frames) {
-                          // 1. W5 + frame
+                      Thread.sleep(100)
+                      log("--- DTR=$dtr RTS=$rts (W5) ---")
+                      for ((name, frame) in variants) {
                           sendW5()
-                          val (r1, raw1) = sendRaw(frame, 350)
-                          log("$name+W5 RX: ${hex(raw1)}")
-                          if (r1 != null) {
-                              log("ЭБУ ОТВЕТИЛ! $name+W5: ${hex(r1)}")
-                              return true
-                          }
-
-                          // 2. frame без W5
-                          port.flush()
-                          Thread.sleep(40)
-                          val (r2, raw2) = sendRaw(frame, 350)
-                          log("$name RX: ${hex(raw2)}")
-                          if (r2 != null) {
-                              log("ЭБУ ОТВЕТИЛ! $name: ${hex(r2)}")
+                          val (resp, raw) = sendRawNoFlush(frame, 350)
+                          log("$name+W5 RX: ${hex(raw)}")
+                          if (resp != null && resp.isNotEmpty() && (resp[0].toInt() and 0xFF) == 0xC1) {
+                              log("ЭБУ ОТВЕТИЛ ($name+W5): ${hex(resp)}")
                               return true
                           }
                       }
-
-                      // 3. Проверка TesterPresent 3E
-                      val tp = byteArrayOf(0x81.toByte(), 0x10, 0xF1.toByte(), 0x3E, 0x40)
-                      val (r3, raw3) = sendRaw(tp, 300)
-                      log("3E RX: ${hex(raw3)}")
-                      if (r3 != null && r3.isNotEmpty() && (r3[0].toInt() and 0xFF) == 0x7E) {
-                          log("TesterPresent OK!")
-                          return true
-                      }
                   }
 
-                  log("ЭБУ не ответил. Включено ли зажигание (ключ ON, горит Check Engine)?")
-                  return false
-              }
-
-              @Synchronized
-              fun request(payload: ByteArray, timeoutMs: Int = 450): ByteArray? {
-                  val frame = buildFrame(payload)
-                  val (resp, _) = sendRaw(frame, timeoutMs)
-                  return resp
-              }
-          }
-
-          object Mikas {
-              fun readLocal(lid: Int) = byteArrayOf(0x21, lid.toByte())
-              fun writeLocal(lid: Int, data: ByteArray) = byteArrayOf(0x3D, lid.toByte()) + data
-              fun startRoutine(lid: Int, data: ByteArray = byteArrayOf()) = byteArrayOf(0x31, lid.toByte()) + data
-              fun readDtcByStatus() = byteArrayOf(0x18, 0xFF.toByte())
-              fun readDtcLegacy() = byteArrayOf(0x13)
-              fun clearDtc() = byteArrayOf(0x14, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())
-          }
-
-          data class Dtc(val code: String, val raw: Int, val status: Int,
-                         val isCurrent: Boolean, val isStored: Boolean, val milOn: Boolean, val desc: String)
-
-          object DtcParser {
-              fun parsePayload(p: ByteArray): List<Dtc> {
-                  if (p.isEmpty()) return emptyList()
-                  if ((p[0].toInt() and 0xFF) == 0x58 && p.size >= 2) {
-                      val cnt = p[1].toInt() and 0xFF
-                      val out = mutableListOf<Dtc>()
-                      var i = 2
-                      repeat(cnt) {
-                          if (i + 3 > p.size) return out
-                          val raw = ((p[i].toInt() and 0xFF) shl 8) or (p[i + 1].toInt() and 0xFF)
-                          val st = p[i + 2].toInt() and 0xFF
-                          out += Dtc(fmt(raw), raw, st, (st and 1) != 0, (st and 2) != 0, (st and 0x80) != 0, desc(raw))
-                          i += 3
-                      }
-                      return out
-                  }
-                  if ((p[0].toInt() and 0xFF) == 0x53 && p.size >= 2) {
-                      val cnt = p[1].toInt() and 0xFF
-                      val out = mutableListOf<Dtc>()
-                      var i = 2
-                      repeat(cnt) {
-                          if (i + 2 > p.size) return out
-                          val raw = ((p[i].toInt() and 0xFF) shl 8) or (p[i + 1].toInt() and 0xFF)
-                          out += Dtc(fmt(raw), raw, 0, false, true, false, desc(raw))
-                          i += 2
-                      }
-                      return out
-                  }
-                  return emptyList()
-              }
-              private fun fmt(raw: Int): String {
-                  val letter = when ((raw shr 12) and 3) { 0 -> 'P'; 2 -> 'B'; 3 -> 'C'; else -> 'P' }
-                  return "%c%04X".format(letter, raw and 0x0FFF)
-              }
-              private fun desc(raw: Int): String = descs[raw] ?: "Код без описания"
-              private val descs = mapOf(
-                  0x0100 to "ДТВ (температура воздуха)", 0x0105 to "ДАД (давление во впуске)",
-                  0x0110 to "ДТОЖ", 0x0120 to "ДПДЗ", 0x0130 to "Датчик кислорода",
-                  0x0300 to "Пропуски зажигания", 0x0320 to "Датчик детонации",
-                  0x0335 to "Датчик коленвала", 0x0340 to "Датчик фазы",
-                  0x0500 to "Датчик скорости", 0x0560 to "Низкое напряжение",
-                  0x0603 to "Ошибка ПЗУ ЭБУ", 0x1600 to "Иммобилайзер"
-              )
-          }
-
-          class MainActivity : AppCompatActivity() {
-              @Volatile private var connected = false
-              private var kline: Kline? = null
-              private var serial: SerialWrap? = null
-              private lateinit var statusBar: TextView
-              private val paramCells = mutableMapOf<String, TextView>()
-              private lateinit var dtcStatus: TextView
-              private lateinit var dtcList: LinearLayout
-              private lateinit var knockCurrent: TextView
-              private lateinit var knockLidInput: EditText
-              private lateinit var knockStatus: TextView
-              private lateinit var scanOutput: TextView
-              private val connLog = StringBuilder()
-              private val ACTION_USB = "com.volga.mikas.USB_PERM"
-              private val running = AtomicBoolean(true)
-
-              private val receiver = object : BroadcastReceiver() {
-                  override fun onReceive(ctx: Context, intent: Intent) {
-                      when (intent.action) {
-                          ACTION_USB -> {
-                              val dev: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                              if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                                  dev?.let { openDevice(it) }
-                              } else appendLog("Нет разрешения USB")
-                          }
-                          UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                              val dev: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                              dev?.let { requestPerm(it) }
-                          }
-                      }
-                  }
-              }
-
-              private fun appendLog(s: String) {
-                  synchronized(connLog) { connLog.append(s).append("\n") }
-                  val txt = synchronized(connLog) { connLog.toString() }
-                  runOnUiThread { if (::scanOutput.isInitialized) scanOutput.text = txt }
-              }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  buildUI()
-                  val f = IntentFilter().apply {
-                      addAction(ACTION_USB)
-                      addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-                  }
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-                      registerReceiver(receiver, f, Context.RECEIVER_EXPORTED)
-                  else registerReceiver(receiver, f)
-                  tryAutoConnect()
-              }
-
-              private fun buildUI() {
-                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                  statusBar = TextView(this).apply {
-                      text = "Включите зажигание и вставьте KKL VAG-COM"
-                      setPadding(24, 24, 24, 24)
-                      setBackgroundColor(Color.parseColor("#EEEEEE"))
-                      textSize = 14f
-                  }
-                  root.addView(statusBar)
-                  val tabs = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      setBackgroundColor(Color.parseColor("#DDDDDD"))
-                  }
-                  val content = FrameLayout(this).apply {
-                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-                  }
-                  val pv = buildParamsView()
-                  val dv = buildDtcView()
-                  val kv = buildKnockView()
-                  val sv = buildScanView()
-                  val views = listOf(pv, dv, kv, sv)
-                  views.forEach { it.visibility = View.GONE }
-                  pv.visibility = View.VISIBLE
-                  views.forEach { content.addView(it) }
-                  listOf("Параметры", "Ошибки", "УОЗ", "Сканер").forEachIndexed { i, t ->
-                      val btn = TextView(this).apply {
-                          text = t; gravity = Gravity.CENTER
-                          setPadding(16, 24, 16, 24); textSize = 14f
-                          setOnClickListener {
-                              views.forEach { it.visibility = View.GONE }
-                              views[i].visibility = View.VISIBLE
-                          }
-                      }
-                      tabs.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                  }
-                  root.addView(tabs); root.addView(content)
-                  setContentView(root)
-                  startPolling()
-              }
-
-              private fun buildParamsView(): View {
-                  val sv = ScrollView(this)
-                  val ll = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(24, 24, 24, 24)
-                  }
-                  sv.addView(ll)
-                  listOf(
-                      "rpm" to "Обороты", "uoz" to "УОЗ", "map" to "ДАД",
-                      "iat" to "ДТВ", "ect" to "ДТОЖ", "tps" to "ДПДЗ",
-                      "volt" to "Напряжение", "inj" to "Впрыск", "rxx" to "РХХ", "flags" to "Флаги"
-                  ).forEach { (k, n) ->
-                      val row = LinearLayout(this).apply {
-                          orientation = LinearLayout.HORIZONTAL; setPadding(0, 12, 0, 12)
-                      }
-                      row.addView(TextView(this).apply { text = n; textSize = 15f },
-                          LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                      val v = TextView(this).apply {
-                          text = "—"; textSize = 17f; gravity = Gravity.END
-                          setTextColor(Color.parseColor("#1976D2"))
-                      }
-                      row.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                      ll.addView(row)
-                      paramCells[k] = v
-                  }
-                  return sv
-              }
-
-              private fun buildDtcView(): View {
-                  val ll = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24)
-                  }
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  val rb = Button(this).apply { text = "Прочитать" }
-                  val cb = Button(this).apply { text = "Стереть" }
-                  row.addView(rb); row.addView(cb); ll.addView(row)
-                  dtcStatus = TextView(this).apply { text = "Нажмите Прочитать"; setPadding(0, 16, 0, 16) }
-                  ll.addView(dtcStatus)
-                  val sv = ScrollView(this)
-                  dtcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                  sv.addView(dtcList)
-                  ll.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-                  rb.setOnClickListener { readDtc() }
-                  cb.setOnClickListener { clearDtc() }
-                  return ll
-              }
-
-              private fun buildKnockView(): View {
-                  val ll = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32)
-                  }
-                  knockCurrent = TextView(this).apply {
-                      text = "Коррекция: —"; textSize = 20f; setPadding(0, 0, 0, 24)
-                  }
-                  ll.addView(knockCurrent)
-                  ll.addView(TextView(this).apply { text = "LID коррекции (hex, например 16):" })
-                  knockLidInput = EditText(this).apply { setText("16"); inputType = InputType.TYPE_CLASS_TEXT }
-                  ll.addView(knockLidInput)
-                  val show = Button(this).apply { text = "Показать по этому LID" }
-                  val reset = Button(this).apply { text = "Сбросить коррекцию УОЗ" }
-                  ll.addView(show); ll.addView(reset)
-                  knockStatus = TextView(this).apply { setPadding(0, 24, 0, 0) }
-                  ll.addView(knockStatus)
-                  show.setOnClickListener {
-                      val lid = try { knockLidInput.text.toString().trim().toInt(16) } catch (_: Exception) { null } ?: return@setOnClickListener
-                      Thread {
-                          val d = readLocal(lid)
-                          runOnUiThread {
-                              if (d != null && d.isNotEmpty()) {
-                                  val raw = d[0].toInt() and 0xFF
-                                  val signed = if (raw > 127) raw - 256 else raw
-                                  knockCurrent.text = "Коррекция: $signed°"
-                              } else knockCurrent.text = "Нет ответа на LID 0x%02X".format(lid)
-                          }
-                      }.start()
-                  }
-                  reset.setOnClickListener {
-                      val lid = try { knockLidInput.text.toString().trim().toInt(16) } catch (_: Exception) { null }
-                      if (lid == null) { knockStatus.text = "Неверный LID"; return@setOnClickListener }
-                      knockStatus.text = "Сброс..."
-                      Thread {
-                          var ok = false
-                          var how = ""
-                          val k = kline
-                          if (connected && k != null) {
-                              val r = k.request(Mikas.writeLocal(lid, byteArrayOf(0.toByte())), 600)
-                              if (r != null && r.isNotEmpty() && (r[0].toInt() and 0xFF) == 0x7D) {
-                                  ok = true; how = "запись 0 в LID 0x%02X".format(lid)
-                              }
-                              if (!ok) for (rt in listOf(0x01, 0x02, 0xFE, 0xFF)) {
-                                  val rr = k.request(Mikas.startRoutine(rt, byteArrayOf(0xFF.toByte())), 600)
-                                  if (rr != null && rr.isNotEmpty() && (rr[0].toInt() and 0xFF) == 0x71) {
-                                      ok = true; how = "рутина 0x31 LID 0x%02X".format(rt); break
-                                  }
-                              }
-                          }
-                          runOnUiThread {
-                              knockStatus.text = if (ok) "Сброс выполнен ($how). Перезапустите двигатель."
-                              else "Сброс не удался. Попробуйте другой LID."
-                          }
-                      }.start()
-                  }
-                  return ll
-              }
-
-              private fun buildScanView(): View {
-                  val ll = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  val btnScan = Button(this).apply { text = "Сканировать LID" }
-                  val btnReconnect = Button(this).apply { text = "Переподключить" }
-                  row.addView(btnScan); row.addView(btnReconnect)
-                  ll.addView(row)
-                  scanOutput = TextView(this).apply { textSize = 11f; setPadding(24, 24, 24, 24) }
-                  val sv = ScrollView(this).apply { addView(scanOutput) }
-                  ll.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-                  btnReconnect.setOnClickListener {
-                      synchronized(connLog) { connLog.clear() }
-                      scanOutput.text = ""
-                      tryAutoConnect()
-                  }
-                  btnScan.setOnClickListener {
-                      appendLog("=== Сканирование LID ===")
-                      Thread {
-                          for (lid in 0x00..0xFF) {
-                              if (!connected || !running.get()) break
-                              val d = readLocal(lid)
-                              if (d != null && d.isNotEmpty()) {
-                                  appendLog("0x%02X: %s".format(lid, d.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }))
-                              }
-                              Thread.sleep(20)
-                          }
-                          appendLog("=== Готово ===")
-                      }.start()
-                  }
-                  return ll
-              }
-
-              private fun startPolling() {
-                  Thread {
-                      while (running.get()) {
-                          if (!connected) { Thread.sleep(500); continue }
-                          pollParams()
-                          Thread.sleep(100)
-                      }
-                  }.start()
-              }
-
-              private fun pollParams() {
-                  val items = listOf<Triple<String, Int, (ByteArray) -> String>>(
-                      Triple("rpm", 0x0C, { b -> if (b.size >= 2) ((((b[0].toInt() and 0xFF) shl 8) or (b[1].toInt() and 0xFF)) / 4).toString() + " об/мин" else "—" }),
-                      Triple("uoz", 0x0D, { b -> if (b.isNotEmpty()) ((b[0].toInt() and 0xFF) - 64).toString() + "°" else "—" }),
-                      Triple("map", 0x0E, { b -> if (b.isNotEmpty()) (b[0].toInt() and 0xFF).toString() + " кПа" else "—" }),
-                      Triple("iat", 0x0F, { b -> if (b.isNotEmpty()) ((b[0].toInt() and 0xFF) - 40).toString() + " °C" else "—" }),
-                      Triple("ect", 0x05, { b -> if (b.isNotEmpty()) ((b[0].toInt() and 0xFF) - 40).toString() + " °C" else "—" }),
-                      Triple("tps", 0x11, { b -> if (b.isNotEmpty()) "%.1f%%".format((b[0].toInt() and 0xFF) * 100.0 / 255.0) else "—" }),
-                      Triple("volt", 0x04, { b -> if (b.isNotEmpty()) "%.1f В".format((b[0].toInt() and 0xFF) * 0.1) else "—" }),
-                      Triple("inj", 0x10, { b -> if (b.size >= 2) "%.2f мс".format((((b[0].toInt() and 0xFF) shl 8) or (b[1].toInt() and 0xFF)) / 100.0) else "—" }),
-                      Triple("rxx", 0x14, { b -> if (b.isNotEmpty()) "%.1f%%".format((b[0].toInt() and 0xFF) * 100.0 / 255.0) else "—" }),
-                      Triple("flags", 0x01, { b -> if (b.isNotEmpty()) "0x%02X".format(b[0].toInt() and 0xFF) else "—" })
-                  )
-                  for ((k, lid, fmt) in items) {
-                      if (!connected || !running.get()) break
-                      val d = readLocal(lid)
-                      val txt = if (d != null) fmt(d) else "нет ответа"
-                      runOnUiThread { paramCells[k]?.text = txt }
-                      Thread.sleep(20)
-                  }
-              }
-
-              @Synchronized
-              private fun readLocal(lid: Int): ByteArray? {
-                  if (!connected) return null
-                  val k = kline ?: return null
-                  val p = k.request(Mikas.readLocal(lid), 450) ?: return null
-                  if (p.size < 3) return null
-                  if ((p[0].toInt() and 0xFF) != 0x61) return null
-                  if ((p[1].toInt() and 0xFF) != (lid and 0xFF)) return null
-                  return p.copyOfRange(2, p.size)
-              }
-
-              private fun readDtc() {
-                  dtcStatus.text = "Чтение..."
-                  Thread {
-                      val dtcs = mutableListOf<Dtc>()
-                      val k = kline
-                      if (connected && k != null) {
-                          val r18 = k.request(Mikas.readDtcByStatus(), 600)
-                          if (r18 != null && r18.isNotEmpty() && (r18[0].toInt() and 0xFF) == 0x58) {
-                              dtcs.addAll(DtcParser.parsePayload(r18))
-                          }
-                          if (dtcs.isEmpty()) {
-                              val r13 = k.request(Mikas.readDtcLegacy(), 600)
-                              if (r13 != null && r13.isNotEmpty() && (r13[0].toInt() and 0xFF) == 0x53) {
-                                  dtcs.addAll(DtcParser.parsePayload(r13))
-                              }
-                          }
-                      }
-                      runOnUiThread {
-                          dtcStatus.text = if (dtcs.isEmpty()) "Ошибок нет" else "Найдено: ${dtcs.size}"
-                          dtcList.removeAllViews()
-                          dtcs.forEach { d ->
-                              val flags = listOfNotNull(
-                                  if (d.isCurrent) "активна" else null,
-                                  if (d.isStored) "сохранена" else null,
-                                  if (d.milOn) "MIL" else null
-                              ).joinToString(", ")
-                              dtcList.addView(TextView(this).apply {
-                                  text = "${d.code}  ${d.desc}\n[$flags]"
-                                  setPadding(0, 12, 0, 12); textSize = 14f
-                              })
-                          }
-                      }
-                  }.start()
-              }
-
-              private fun clearDtc() {
-                  dtcStatus.text = "Стирание..."
-                  Thread {
-                      var ok = false
-                      val k = kline
-                      if (connected && k != null) {
-                          val r = k.request(Mikas.clearDtc(), 600)
-                          ok = r != null && r.isNotEmpty() && (r[0].toInt() and 0xFF) == 0x54
-                      }
-                      runOnUiThread {
-                          dtcStatus.text = if (ok) "Ошибки стёрты" else "Не удалось"
-                          if (ok) readDtc()
-                      }
-                  }.start()
-              }
-
-              private fun tryAutoConnect() {
-                  val usb = getSystemService(UsbManager::class.java)
-                  val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usb)
-                  if (drivers.isEmpty()) {
-                      appendLog("USB драйвер не найден. Проверьте OTG и подключение адаптера.")
-                      return
-                  }
-                  val drv = drivers[0]
-                  val dev = drv.device
-                  appendLog("Найден USB: VID=${Integer.toHexString(dev.vendorId)} PID=${Integer.toHexString(dev.productId)}, драйвер=${drv.javaClass.simpleName}")
-                  if (usb.hasPermission(dev)) openDevice(dev) else requestPerm(dev)
-              }
-
-              private fun requestPerm(dev: UsbDevice) {
-                  val usb = getSystemService(UsbManager::class.java)
-                  val flags = PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                  val pi = PendingIntent.getBroadcast(
-                      this, 0, Intent(ACTION_USB).setPackage(packageName), flags
-                  )
-                  usb.requestPermission(dev, pi)
-              }
-
-              private fun openDevice(dev: UsbDevice) {
-                  val usb = getSystemService(UsbManager::class.java)
-                  val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usb)
-                  val drv = drivers.firstOrNull { it.device.deviceId == dev.deviceId } ?: run {
-                      appendLog("Драйвер не найден для устройства"); return
-                  }
-                  val connection = usb.openDevice(dev)
-                  if (connection == null) { appendLog("Не открыть USB-устройство"); return }
-                  val port = drv.ports[0]
-                  val s = SerialWrap(port, connection)
-                  if (!s.open(10400)) { appendLog("Не открыть COM-порт"); return }
-                  serial = s
-                  runOnUiThread {
-                      statusBar.text = "Поиск ЭБУ (перебор DTR/RTS + W5)..."
-                      statusBar.setBackgroundColor(Color.parseColor("#FFF9C4"))
-                  }
-                  Thread {
-                      appendLog("=== Подключение K-Line ===")
-                      val k = Kline(s)
-                      val ok = k.init { msg -> appendLog(msg) }
-                      kline = k
-                      connected = ok
-                      runOnUiThread {
-                          statusBar.text = if (ok) "Подключено к ЭБУ!" else "ЭБУ не ответил. Смотри лог в «Сканер»"
-                          statusBar.setBackgroundColor(if (ok) Color.parseColor("#C8E6C9") else Color.parseColor("#FFCDD2"))
-                      }
-                  }.start()
-              }
-
-              override fun onDestroy() {
-                  running.set(false)
-                  super.onDestroy()
-                  try { unregisterReceiver(receiver) } catch (_: Exception) {}
-              }
-          }
-          EOF
-
-      - name: Build APK
-        run: |
-          set +e
-          /tmp/gradle-8.2/bin/gradle assembleDebug --no-daemon --stacktrace > build.log 2>&1
-          RC=$?
-          if [ $RC -ne 0 ]; then
-            echo "=== ОШИБКА СБОРКИ ==="
-            tail -n 60 build.log
-            grep -E "^e: |error:|FAILURE:|What went wrong|Could not resolve|Unresolved reference|Type mismatch|Execution failed" build.log | head -n 15 | while IFS= read -r line; do
-              echo "::error title=Gradle Error::$line"
-            done
-            exit $RC
-          fi
-
-      - name: Upload APK
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mikas-diag-apk
-          path: app/build/outputs/apk/debug/*.apk
-          retention-days: 30
-
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          retention-days: 7
+                  log("--- Резерв: 5 bps Slow Init (0x33) ---")
+                  for ((dtr, rts) in states) {
+                      port.setLines(dtr, rts)
+                      port.setBaud(10400)
+                      port.flush()
+                      Thread.sleep(60)
+                      log("Slow Init DTR=$dtr RTS=$rts...")
+                      sendSlowInit { m -> log(m) }
+                      val frame = byteArrayOf(0x81.toByte(), 0x10.toByte(), 0xF1.toByte(), 0x81.toByte(), 0xFD.toByte())
+                      val (resp, raw) = sendRawNoFlush(frame, 350)
+                      log("SlowInit+81_10 RX: ${hex(raw)}")
+                      if (resp != null && resp.isNotEmpty() && (resp[0].toInt() and 0xFF) == 0xC1) {
+                          log("ЭБУ ОТВЕТ
