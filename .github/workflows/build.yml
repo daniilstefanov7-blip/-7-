@@ -45,7 +45,7 @@ jobs:
           EOF
           cat << 'EOF' > app/build.gradle.kts
           plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
-          android { namespace="com.volga.mikas"; compileSdk=34; defaultConfig { applicationId="com.volga.mikas"; minSdk=24; targetSdk=34; versionCode=12; versionName="4.2" }; compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }; kotlinOptions { jvmTarget="17" } }
+          android { namespace="com.volga.mikas"; compileSdk=34; defaultConfig { applicationId="com.volga.mikas"; minSdk=24; targetSdk=34; versionCode=13; versionName="4.3" }; compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }; kotlinOptions { jvmTarget="17" } }
           dependencies { implementation("androidx.appcompat:appcompat:1.6.1"); implementation("com.google.android.material:material:1.11.0"); implementation("com.github.mik3y:usb-serial-for-android:3.8.0") }
           EOF
           cat << 'EOF' > app/src/main/AndroidManifest.xml
@@ -152,13 +152,13 @@ jobs:
               fun w5() {
                   try {
                       s.baud(360); s.flush(5); s.wr(ba(0))
-                      Thread.sleep(26); s.baud(baud); Thread.sleep(22)
+                      Thread.sleep(25); s.baud(baud); Thread.sleep(25)
                   } catch (_: Exception) {}
               }
               fun init(log: (String) -> Unit): Boolean {
                   val speeds = listOf(9600, 10400)
                   val frames = listOf(
-                      ba(0x81, 0x10, 0xF1, 0x81, 0xFD),
+                      ba(0x81, 0x10, 0xF1, 0x81, 0x03),
                       ba(0xC1, 0x33, 0xF1, 0x81, 0x9A),
                       ba(0x81, 0x10, 0xF1, 0x3E, 0x40)
                   )
