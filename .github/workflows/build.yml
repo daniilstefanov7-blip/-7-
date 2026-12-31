@@ -45,7 +45,7 @@ jobs:
           EOF
           cat << 'EOF' > app/build.gradle.kts
           plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
-          android { namespace="com.volga.mikas"; compileSdk=34; defaultConfig { applicationId="com.volga.mikas"; minSdk=24; targetSdk=34; versionCode=15; versionName="5.1 Unified" }; compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }; kotlinOptions { jvmTarget="17" } }
+          android { namespace="com.volga.mikas"; compileSdk=34; defaultConfig { applicationId="com.volga.mikas"; minSdk=24; targetSdk=34; versionCode=16; versionName="5.2" }; compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }; kotlinOptions { jvmTarget="17" } }
           dependencies { implementation("androidx.appcompat:appcompat:1.6.1"); implementation("com.google.android.material:material:1.11.0"); implementation("com.github.mik3y:usb-serial-for-android:3.8.0") }
           EOF
           cat << 'EOF' > app/src/main/AndroidManifest.xml
@@ -239,7 +239,7 @@ jobs:
               val SUB = 0xFF8B949E.toInt()
 
               val STOCK_LIDS = mapOf(
-                  "ENG_RPM" to 0x1E, "UOZ" to 0x26, "MAF" to 0x20, "TPS" to 0x21,
+                  "ENG_RPM" to 0x1E, "UOZ" to 0x26, "MAF" to 0x21, "TPS" to 0x20,
                   "ENG_TEMP" to 0x1A, "AIR_TEMP" to 0x1C, "ONBOARD_VOLT" to 0x5C,
                   "IDLE_STEP" to 0x5C, "INJ_TIME" to 0x40, "FUEL_CONS" to 0x21
               )
@@ -636,7 +636,7 @@ jobs:
               fun meta(k: String): Triple<String, String, Boolean> = when (k) {
                   "ENG_RPM" -> Triple("ОБОРОТЫ", "об/мин", true)
                   "UOZ" -> Triple("УОЗ", "°", false)
-                  "MAF" -> Triple("ДАД", "кПа", true)
+                  "MAF" -> Triple(if (currentProfile == "STOCK") "ДМРВ (MAF)" else "ДАД (MAP)", if (currentProfile == "STOCK") "кг/ч" else "кПа", true)
                   "TPS" -> Triple("ДПДЗ", "%", true)
                   "ENG_TEMP" -> Triple("ДТОЖ", "°C", false)
                   "AIR_TEMP" -> Triple("ДТВ", "°C", false)
@@ -683,10 +683,19 @@ jobs:
                           }
                       } else if (key == "MAF") {
                           if (d != null && d.isNotEmpty()) {
-                              val v = d[0].toInt() and 0xFF
-                              txt = "$v"
-                              pct = (v * 100 / 120).coerceIn(0, 100)
-                              col = if (v > 100) ACC else TXT
+                              if (currentProfile == "STOCK") {
+                                  if (d.size >= 2) {
+                                      val v = (((d[0].toInt() and 0xFF) shl 8) or (d[1].toInt() and 0xFF)) / 100.0
+                                      txt = "%.1f".format(v)
+                                      pct = (v * 100 / 200).toInt().coerceIn(0, 100)
+                                      col = if (v > 150) ACC else TXT
+                                  }
+                              } else {
+                                  val v = d[0].toInt() and 0xFF
+                                  txt = "$v"
+                                  pct = (v * 100 / 120).coerceIn(0, 100)
+                                  col = if (v > 100) ACC else TXT
+                              }
                           }
                       } else if (key == "TPS") {
                           if (d != null && d.isNotEmpty()) {
